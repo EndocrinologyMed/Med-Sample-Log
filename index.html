@@ -181,7 +181,7 @@ td.no-print .btn{margin:2px 2px 2px 0}
       <button id="hdr-signout-btn" onclick="signOut()" class="session-sel" style="display:none;cursor:pointer;margin-left:8px;font-size:11px;padding:3px 8px">Sign out</button>
       <select id="timeout-sel" class="session-sel" style="display:none;font-size:11px;padding:3px 6px;margin-left:4px" onchange="startSessionTimer(parseInt(this.value))" title="Session timeout">
         <option value="5">5 min</option><option value="10">10 min</option><option value="15" selected>15 min</option>
-        <option value="30">30 min</option><option value="60">60 min</option><option value="0">No timeout</option>
+        <option value="30">30 min</option><option value="60">60 min</option>
       </select>
     </div>
   </div>
@@ -768,7 +768,7 @@ td.no-print .btn{margin:2px 2px 2px 0}
           <div class="field"><label>Sample limit window (days)</label><input id="cfg-sample-days" type="number" min="1" max="730"/><span style="font-size:11px;color:var(--muted)">Rolling window for the limit above</span></div>
           <div class="field"><label>Expiry warning (days out)</label><input id="cfg-expiry-warn" type="number" min="1" max="180"/><span style="font-size:11px;color:var(--muted)">Warn when a lot expires within N days</span></div>
           
-          <div class="field"><label>Session timeout (minutes)</label><input id="cfg-session-timeout" type="number" min="0" max="480"/><span style="font-size:11px;color:var(--muted)">0 = no auto sign-out</span></div>
+          <div class="field"><label>Session timeout (minutes)</label><input id="cfg-session-timeout" type="number" min="5" max="480"/><span style="font-size:11px;color:var(--muted)">Minutes of inactivity before sign-out (5-480)</span></div>
           <div class="field"><label>Inventory baseline date</label><input id="cfg-inv-baseline" type="date"/><span style="font-size:11px;color:var(--muted)">Dispensing/disposals before this date won't count against current stock -- use after a reset</span></div>
         </div>
       </div>
@@ -783,7 +783,7 @@ td.no-print .btn{margin:2px 2px 2px 0}
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-top:1px solid var(--border);background:var(--bg);border-radius:0 0 var(--radius-lg) var(--radius-lg)">
       <p style="font-size:12px;color:var(--muted)">Changes are saved to Supabase and apply to all devices immediately.</p>
-      <button id="cfg-save-btn" class="btn btn-primary" onclick="saveClinicConfig()">&#128190; Save all changes</button>
+      <div style="display:flex;gap:8px;align-items:center"><button id="failed-writes-btn" type="button" class="btn btn-ghost btn-sm" onclick="reviewFailedWrites()">Failed saves on this computer (0)</button><button id="cfg-save-btn" class="btn btn-primary" onclick="saveClinicConfig()">&#128190; Save all changes</button></div>
     </div>
   </div>
 </div>
@@ -964,7 +964,7 @@ var CONFIG = {
 // END CONFIGURATION
 // ================================================================
 
-var APP_VERSION='2026-12-04a'; 
+var APP_VERSION='2026-12-04b'; 
 var MEDS=CONFIG.medications,PHYSICIANS=CONFIG.providers,STAFF_LIST=CONFIG.staff;
 function pad(n){return String(n).padStart(2,'0');} 
 function normLot(s){return String(s||'').trim().toUpperCase();} 
@@ -1120,7 +1120,25 @@ async function _execWrite(op){
 }
 function showFailedWrites(){var f=JSON.parse(localStorage.getItem('sb_failed_writes')||'[]');
   console.table(f.map(function(o){return{table:o.table,method:o.method,id:o.data&&(o.data.id||o.data.key),tries:o._tries,error:o._err};}));return f;}
-// Swap characters that could inject code into other computers' screens
+function updateFailedBtn(){var b=document.getElementById('failed-writes-btn');if(!b)return;var n=JSON.parse(localStorage.getItem('sb_failed_writes')||'[]').length;b.textContent='Failed saves on this computer ('+n+')';b.className=n?'btn btn-danger btn-sm':'btn btn-ghost btn-sm';}
+function reviewFailedWrites(){
+  var f=JSON.parse(localStorage.getItem('sb_failed_writes')||'[]');
+  if(!f.length){alert('No failed saves on this computer.');return;}
+  var lines=f.slice(0,20).map(function(o,i){return (i+1)+'. '+o.table+' '+o.method+' '+((o.data&&(o.data.id||o.data.key))||'')+' -- '+String(o._err||'').slice(0,80);}).join('\n');
+  if(confirm(f.length+' change(s) on this computer were rejected by the server:\n\n'+lines+(f.length>20?'\n...':'')+'\n\nOK = try saving them again now\nCancel = more options')){
+    var q=JSON.parse(localStorage.getItem('sb_write_queue')||'[]');
+    f.forEach(function(o){delete o._tries;delete o._err;q.push(o);});
+    localStorage.setItem('sb_write_queue',JSON.stringify(q));localStorage.removeItem('sb_failed_writes');
+    _flushWriteQueue().then(function(){updateFailedBtn();toast('Retried failed saves');});
+    return;
+  }
+  if(confirm('Permanently discard these '+f.length+' failed change(s) from this computer?\n\nOnly do this once you have checked they are not needed. This is recorded in the Audit Log.')){
+    var ar={ts:new Date().toISOString(),action:'data-gap',id:'FAILED-WRITES',field:'failed saves discarded',before:(f.length+' change(s): '+f.map(function(o){return o.table+' '+((o.data&&(o.data.id||o.data.key))||'');}).join(', ')).slice(0,500),after:'discarded by admin',by:sessionStaff()||'?'};
+    DB.auditLog.unshift(ar);sbSaveAudit(ar);
+    localStorage.removeItem('sb_failed_writes');updateFailedBtn();toast('Failed saves cleared');
+  }
+}
+  // Swap characters that could inject code into other computers' screens
 function cleanText(v){
   if(typeof v==='string')return v.replace(/</g,'\u2039').replace(/>/g,'\u203A').replace(/"/g,'\u201D');
   if(Array.isArray(v))return v.map(cleanText);
@@ -3149,7 +3167,7 @@ function repopulateDropdowns(){
 }
 function openConfigEditor(){
   requirePin(function(){
-    renderConfigEditorUI();
+    renderConfigEditorUI();updateFailedBtn();
     document.getElementById('config-editor-modal').style.display='flex';
   });
 }
