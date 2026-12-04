@@ -964,7 +964,7 @@ var CONFIG = {
 // END CONFIGURATION
 // ================================================================
 
-var APP_VERSION='2026-11-10a'; 
+var APP_VERSION='2026-12-04a'; 
 var MEDS=CONFIG.medications,PHYSICIANS=CONFIG.providers,STAFF_LIST=CONFIG.staff;
 function pad(n){return String(n).padStart(2,'0');} 
 function normLot(s){return String(s||'').trim().toUpperCase();} 
@@ -1010,16 +1010,14 @@ var _db=supabase.createClient(_SB_URL,_SB_KEY);
 function _sbDot(c,t){var d=document.getElementById('sync-dot');if(d){d.style.background=c;d.title=t;}}
 function _sbBadge(){var q=JSON.parse(localStorage.getItem('sb_write_queue')||'[]');var b=document.getElementById('sync-badge'),c=document.getElementById('sync-count');if(b&&c){if(q.length){b.style.display='inline';c.textContent=q.length;}else b.style.display='none';}}
 // Supabase returns at most 1,000 rows per request, so load in batches until everything is in
-async function fetchAll(table){
-  var all=[],from=0,size=1000;
+async function fetchAll(table,par){
+  var all=[],from=0,size=1000;par=par||1;
   while(true){
-    var r=await _db.from(table).select('*').order('created_at',{ascending:false}).order('id',{ascending:true}).range(from,from+size-1);
-    if(r.error)throw r.error;
-    var rows=r.data||[];all=all.concat(rows);
-    if(rows.length<size)break;
-    from+=size;
+    var rs=[];for(var k=0;k<par;k++){var a=from+k*size;rs.push(_db.from(table).select('*').order('created_at',{ascending:false}).order('id',{ascending:true}).range(a,a+size-1));}
+    rs=await Promise.all(rs);
+    for(var j=0;j<rs.length;j++){if(rs[j].error)throw rs[j].error;var rows=rs[j].data||[];all=all.concat(rows);if(rows.length<size)return {data:all,error:null};}
+    from+=par*size;
   }
-  return {data:all,error:null};
 }
 function mapEntry(r){return Object.assign({},r,{patientMrn:r.patient_mrn,editHistory:r.edit_history||[]});}
 function mapStockIn(r){return Object.assign({},r,{qtyReceived:r.qty_received,rep:r.location||'',receivedBy:r.received_by||''});}
@@ -1029,12 +1027,13 @@ function mapRecall(r){return Object.assign({patientActions:{},actionNotes:'',act
 async function loadFromSupabase(){
   try{
     var res=await Promise.all([
-      fetchAll('log_entries'),
+      fetchAll('log_entries',2),
       fetchAll('stock_in'),
       fetchAll('disposals'),
       fetchAll('recalls'),
       _db.from('audit_log').select('*').order('created_at',{ascending:false}).limit(500),
-      _db.from('settings').select('*')
+      _db.from('settings').select('*'),
+      _db.from('inventory_checks').select('*').order('created_at',{ascending:false})
     ]);
     DB.entries=(res[0].data||[]).map(mapEntry);
     DB.stockIn=(res[1].data||[]).map(mapStockIn);
@@ -1059,8 +1058,7 @@ async function loadFromSupabase(){
     }
     var dAl=(res[5].data||[]).find(function(x){return x.key==='dismissed_alerts';});DISMISSED=(dAl&&dAl.value)||{};
     var fl=(res[5].data||[]).find(function(x){return x.key==='fda_lot_check';});window._fdaLot=(fl&&fl.value)||{ts:0,hits:[]};mergeFdaLotHits();
-    try{var icRes=await _db.from('inventory_checks').select('*').order('created_at',{ascending:false});DB.inventoryChecks=icRes.data||[];}
-    catch(e){console.warn('inventory_checks table missing -- create it in Supabase.');DB.inventoryChecks=[];}
+    DB.inventoryChecks=(!res[6].error&&res[6].data)||[];
     if(DB.entries.length)nextE=Math.max.apply(null,DB.entries.map(function(x){return parseInt((x.id||'').replace('MS-',''))||0;}))+1;
     if(DB.stockIn.length)nextS=Math.max.apply(null,DB.stockIn.map(function(x){return parseInt((x.id||'').replace('SI-',''))||0;}))+1;
     if(DB.recalls.length)nextR=Math.max.apply(null,DB.recalls.map(function(x){return parseInt((x.id||'').replace('RC-',''))||0;}))+1;
@@ -1155,7 +1153,7 @@ async function sbSaveDisposal(d){await sbWrite('disposals','upsert',{id:d.id,dat
 async function sbSaveThresholds(){await sbWrite('settings','upsert',{key:'thresholds',value:DB.settings.thresholds});}
 function save(){localStorage.setItem('endo_db2',JSON.stringify(DB));localStorage.setItem('endo_ids2',JSON.stringify({e:nextE,s:nextS,r:nextR}));}
 async function pollSupabase(){
-  if(!_sbReady||!navigator.onLine||!sessionStaff())return;
+  if(!_sbReady||!navigator.onLine||!sessionStaff()||document.hidden)return;
   // Flush any queued (unsynced) local writes first -- otherwise the fetch below
   // will overwrite local state and any not-yet-synced entries will vanish.
   var pending=JSON.parse(localStorage.getItem('sb_write_queue')||'[]');
@@ -1167,7 +1165,7 @@ async function pollSupabase(){
   if(stillPending.length)return;
   try{
     var res=await Promise.all([
-      fetchAll('log_entries'),
+      fetchAll('log_entries',2),
       fetchAll('stock_in'),
       fetchAll('disposals'),
       fetchAll('recalls'),
@@ -3480,7 +3478,7 @@ async function checkForUpdate(){
   function startUpdateChecker(){   
     setTimeout(checkForUpdate,60000);   
     setInterval(checkForUpdate,5*60*1000);   
-    document.addEventListener('visibilitychange',function(){if(!document.hidden)checkForUpdate();}); 
+    document.addEventListener('visibilitychange',function(){if(!document.hidden){checkForUpdate();pollSupabase();}}); 
   }  
   // ── INIT ──────────────────────────────────────────────────────
 function init(){
