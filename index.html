@@ -964,7 +964,7 @@ var CONFIG = {
 // END CONFIGURATION
 // ================================================================
 
-var APP_VERSION='2026-12-04b'; 
+var APP_VERSION='2026-12-04c'; 
 var MEDS=CONFIG.medications,PHYSICIANS=CONFIG.providers,STAFF_LIST=CONFIG.staff;
 function pad(n){return String(n).padStart(2,'0');} 
 function normLot(s){return String(s||'').trim().toUpperCase();} 
@@ -2255,7 +2255,6 @@ function addDisposal(){
   DB.disposals.unshift(entry);
   var ar={ts:new Date().toISOString(),action:'disposal',id:id,field:'disposal',before:'--',after:qty+'x '+b.med+' Lot '+b.lot+' ('+(b.rep||'no location')+') -- '+reason,by:staff};
   DB.auditLog.unshift(ar);sbSaveDisposal(entry);sbSaveAudit(ar);save();
-  if(qty===b.remaining){var sn=JSON.parse(localStorage.getItem('snoozed_alerts')||'{}');sn['exp:'+b.lot+':'+b.med]='dismissed';localStorage.setItem('snoozed_alerts',JSON.stringify(sn));}
   ['dp-lot','dp-med','dp-notes'].forEach(function(i){document.getElementById(i).value='';});
   document.getElementById('dp-reason').value='';document.getElementById('dp-qty').value=1;disposalLotFill('');
   renderDisposals();renderInventory();renderAlerts();renderRecentLots();updateStats();updateBadge();
@@ -2275,7 +2274,7 @@ function renderDisposals(){
 }
 // ── ALERT SNOOZE ─────────────────────────────────────────────
 function snoozeAlert(key){var snoozed=JSON.parse(localStorage.getItem('snoozed_alerts')||'{}');snoozed[key]=today();localStorage.setItem('snoozed_alerts',JSON.stringify(snoozed));renderAlerts();updateBadge();toast('Alert snoozed until tomorrow.');}
-function isSnoozed(key){var snoozed=JSON.parse(localStorage.getItem('snoozed_alerts')||'{}');return snoozed[key]===today()||snoozed[key]==='dismissed';}
+function isSnoozed(key){var snoozed=JSON.parse(localStorage.getItem('snoozed_alerts')||'{}');return snoozed[key]===today();}
 function isDismissed(k){return !!DISMISSED[k];}
 async function dismissAlert(k){
   var lbl=(window._alertLabels||{})[k]||k;
@@ -2315,18 +2314,25 @@ function disposeFromBucket(key){
 }
 // ── ALERTS ────────────────────────────────────────────────────
 function renderAlerts(){
-  var al=[],seenLots={},_alertInv=computeInv();
-  DB.stockIn.forEach(function(s){
-    var k=s.lot+s.med;if(seenLots[k])return;seenLots[k]=true;
-    var d=daysTo(s.exp),rem=_alertInv.filter(function(i){return i.med===s.med&&i.lot===normLot(s.lot);}).reduce(function(t,i){return t+i.remaining;},0);
-    if(rem<=0)return;
-    var snoozeKey='exp:'+s.lot+':'+s.med;
-    if(d<0){al.push({cls:'danger',icon:'&#9888;',title:'EXPIRED STOCK: '+s.med+' (Lot '+s.lot+')',sub:'Expired '+Math.abs(d)+' day'+(Math.abs(d)===1?'':'s')+' ago -- '+rem+' unit'+(rem===1?'':'s')+' on hand -- '+(s.rep||''),disposeBtn:{lot:s.lot,med:s.med}});}
-    else if(d<=CONFIG.expiryWarnDays){if(isSnoozed(snoozeKey))return;al.push({cls:'warn',icon:'&#9200;',title:'Expiring in '+d+' day'+(d===1?'':'s')+': '+s.med,sub:'Lot '+s.lot+' -- '+rem+' unit'+(rem===1?'':'s')+' remaining -- '+(s.rep||''),snoozeKey:snoozeKey});}
+    var al=[],neg=[],fyi=[],_alertInv=computeInv();
+  // Expiry -- one alert per lot, listing every location that still has stock
+  var grp={},gOrder=[];
+  _alertInv.forEach(function(b){
+    if(b.remaining<=0)return;
+    var gk=b.lot+'|'+String(b.med||'').trim().toLowerCase();
+    if(!grp[gk]){grp[gk]={lot:b.lot,med:b.med,exp:b.exp,rem:0,locs:[]};gOrder.push(gk);}
+    var g=grp[gk];g.rem+=b.remaining;g.locs.push(esc(b.rep||'No location')+' '+b.remaining);
+    if(b.exp&&(!g.exp||b.exp<g.exp))g.exp=b.exp;
+  });
+  gOrder.forEach(function(gk){
+    var g=grp[gk],d=daysTo(g.exp),units=g.rem+' unit'+(g.rem===1?'':'s'),where=g.locs.join(', ');
+    var snoozeKey='exp:'+g.lot+':'+g.med;
+    if(d<0){al.push({cls:'danger',icon:'&#9888;',title:'EXPIRED STOCK: '+esc(g.med)+' (Lot '+esc(g.lot)+')',sub:'Expired '+Math.abs(d)+' day'+(Math.abs(d)===1?'':'s')+' ago -- '+units+' on hand: '+where,disposeBtn:{lot:g.lot,med:g.med}});}
+    else if(d<=CONFIG.expiryWarnDays){if(isSnoozed(snoozeKey))return;al.push({cls:'warn',icon:'&#9200;',title:'Expiring in '+d+' day'+(d===1?'':'s')+': '+esc(g.med),sub:'Lot '+esc(g.lot)+' -- '+units+' remaining: '+where,snoozeKey:snoozeKey});}
   });
     var inv=_alertInv;
   var dismissedList=[];window._alertLabels={};
-  inv.filter(function(i){return i.remaining<0;}).forEach(function(i){var dk='neg:'+i.key+':'+i.remaining;window._alertLabels[dk]='Count below zero: '+i.med+' (Lot '+i.lot+') -- '+(i.rep||'No location')+' shows '+i.remaining;if(isDismissed(dk)){dismissedList.push(dk);return;}if(isSnoozed('negsnz:'+i.key))return;al.push({cls:'danger',icon:'&#10067;',title:'Count below zero: '+esc(i.med)+' (Lot '+esc(i.lot)+')',sub:esc(i.rep||'No location')+' -- shows '+i.remaining+'. More was logged out than received. Check for a missed receipt, a lot-number typo, or an entry logged under the wrong location.',dismissKey:dk,invLot:i.lot,snoozeKey:'negsnz:'+i.key});});
+  inv.filter(function(i){return i.remaining<0;}).forEach(function(i){neg.push(i);});
   DB.recalls.filter(function(r){return r.active;}).forEach(function(r){
   var cnt=DB.entries.filter(function(e){return e.lot.trim().toLowerCase()===r.lot.trim().toLowerCase();}).length;
     var checklist=CONFIG.recallChecklist||[],seen={},patients=[];
@@ -2345,8 +2351,7 @@ function renderAlerts(){
       return;
     }
     if(r.dismissed)return;
-    var severity=fdaClassOf(cls)==='I'?'danger':'warn';
-    al.push({cls:severity,icon:'&#128276;',title:'FDA recall: '+esc(r.firm||'Unknown firm')+fdaClassBadge(cls),sub:esc((r.product||'').slice(0,120))+'...',fdaNum:r.recall_number,fdaLots:r.lots});
+        fyi.push(r);
   });
   var alEl=document.getElementById('alerts-list');
   var _bdg=document.getElementById('badge-alerts');if(_bdg){if(al.length){_bdg.textContent=al.length;_bdg.classList.remove('hidden');}else _bdg.classList.add('hidden');}
@@ -2364,6 +2369,8 @@ function renderAlerts(){
     return'<div class="alert-item '+a.cls+'"><div class="alert-icon">'+a.icon+'</div><div class="alert-content"><div class="alert-title">'+a.title+'</div><div class="alert-sub">'+a.sub+'</div></div><div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap">'+btns+'</div></div>';
   }).join('');}
     if(dismissedList.length){alEl.innerHTML+='<details style="margin-top:12px"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">Dismissed alerts ('+dismissedList.length+')</summary>'+dismissedList.map(function(k){var d=DISMISSED[k]||{};return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);font-size:12px"><span style="flex:1">'+esc(window._alertLabels[k])+' <span style="color:var(--muted)">-- dismissed by '+esc(d.by||'?')+' '+esc(fmtD(d.date||''))+'</span></span><button class="btn btn-sm btn-ghost no-print" onclick="restoreAlert(\''+jsArg(k)+'\')">Restore</button></div>';}).join('')+'</details>';}
+  if(neg.length){alEl.innerHTML+='<details style="margin-top:12px"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">Count below zero ('+neg.length+') -- usually a missed receipt, a lot typo, or the wrong location</summary>'+neg.map(function(i){return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);font-size:12px"><span style="flex:1"><strong>'+esc(i.med)+'</strong> (Lot '+esc(i.lot)+') -- '+esc(i.rep||'No location')+' shows '+i.remaining+'</span><button class="btn btn-sm btn-ghost no-print" onclick="showLotInInventory(\''+jsArg(i.lot)+'\')">Show in inventory</button></div>';}).join('')+'</details>';}
+  if(fyi.length){alEl.innerHTML+='<details style="margin-top:12px"><summary style="cursor:pointer;font-size:12px;color:var(--muted)">FDA notices -- FYI, not your lots ('+fyi.length+')</summary>'+fyi.map(function(r){var n=jsArg(r.recall_number);return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);font-size:12px"><span style="flex:1"><strong>'+esc(r.firm||'Unknown firm')+'</strong>'+fdaClassBadge(r.classification||'')+' -- '+esc((r.product||'').slice(0,120))+'</span><button class="btn btn-sm btn-ghost no-print" onclick="flagFDAAsRecall(\''+n+'\')">Flag</button><button class="btn btn-sm btn-ghost no-print" onclick="dismissFDA(\''+n+'\')">Dismiss</button></div>';}).join('')+'</details>';}
   // Recall history
   var rcEl=document.getElementById('recalls-list');
   if(!DB.recalls.length){rcEl.innerHTML='<p style="font-size:12px;color:var(--muted)">No recalls logged.</p>';return;}
@@ -2887,10 +2894,29 @@ async function checkFDALots(force){
     Object.keys(hits).forEach(function(k){if(!old.some(function(o){return o.recall_number===k;}))old.push(hits[k]);});
     window._fdaLot={ts:st.ts||0,hits:old,lotsChecked:list.length,errors:errors};
   }else window._fdaLot={ts:Date.now(),hits:Object.keys(hits).map(function(k){return hits[k];}),lotsChecked:list.length};
-  await sbWrite('settings','upsert',{key:'fda_lot_check',value:window._fdaLot});
+  await sbWrite('settings','upsert',{key:'fda_lot_check',value:window._fdaLot});   notifyFdaLotMatches(Object.keys(hits).map(function(k){return hits[k];}));
   mergeFdaLotHits();
 }
-async function dismissFDA(n){
+async function notifyFdaLotMatches(hits){
+  if(!hits||!hits.length)return;
+  try{
+    var rs=await _db.from('settings').select('value').eq('key','fda_lot_emailed').maybeSingle();
+    var sent=(rs.data&&rs.data.value)||{},changed=false;
+    for(var i=0;i<hits.length;i++){
+      var h=hits[i],ml=(h.matchedLots||[]).slice().sort(),k=h.recall_number+':'+ml.join(',');
+      if(!ml.length||sent[k])continue;
+      if(ml.every(function(l){return DB.recalls.some(function(x){return normLot(x.lot)===normLot(l);});}))continue;
+      try{
+        await emailjs.send('oaibasha','template_u7v4b8a',{lot:ml.join(', '),med:(h.product||'Unknown').slice(0,100),reason:'FDA RECALL MATCHES YOUR LOT (not yet flagged) -- FDA '+h.recall_number+(h.classification?' ('+h.classification+')':'')+' -- '+(h.reason||'').slice(0,200),mrns:'Open the Sample Log (Alerts & Recalls tab) to review and flag this lot.',timestamp:new Date().toLocaleString()});
+        sent[k]={date:today(),by:sessionStaff()||'auto'};changed=true;
+        var ar={ts:new Date().toISOString(),action:'recall-action',id:h.recall_number,field:'FDA lot match emailed',before:'--',after:'Lot(s) '+ml.join(', ')+' -- email sent',by:sessionStaff()||'system'};
+        DB.auditLog.unshift(ar);sbSaveAudit(ar);
+      }catch(e){console.warn('FDA match email failed:',e);}
+    }
+    if(changed)await sbWrite('settings','upsert',{key:'fda_lot_emailed',value:sent});
+  }catch(e){console.warn('FDA match notify failed:',e);}
+}
+  async function dismissFDA(n){
   if(!DB.fdaRecalls)DB.fdaRecalls=[];
   var r=DB.fdaRecalls.find(function(x){return x.recall_number===n;});
   if(r){r.dismissed=true;}
