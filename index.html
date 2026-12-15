@@ -964,7 +964,7 @@ var CONFIG = {
 // END CONFIGURATION
 // ================================================================
 
-var APP_VERSION='2026-12-04c'; 
+var APP_VERSION='2026-12-14a'; 
 var MEDS=CONFIG.medications,PHYSICIANS=CONFIG.providers,STAFF_LIST=CONFIG.staff;
 function pad(n){return String(n).padStart(2,'0');} 
 function normLot(s){return String(s||'').trim().toUpperCase();} 
@@ -1019,6 +1019,39 @@ async function fetchAll(table,par){
     from+=par*size;
   }
 }
+// ── SYNC: download only what changed (2026-12-14a) ──
+var SYNC_TABLES={
+  log_entries:{key:'entries',map:function(r){return mapEntry(r);}},
+  stock_in:{key:'stockIn',map:function(r){return mapStockIn(r);}},
+  disposals:{key:'disposals',map:function(r){return r;}},
+  recalls:{key:'recalls',map:function(r){return mapRecall(r);}}
+};
+var _syncMark={},_lastFullSync=0;
+function noteMark(t,rows){(rows||[]).forEach(function(r){if(r.updated_at&&(!_syncMark[t]||Date.parse(r.updated_at)>Date.parse(_syncMark[t])))_syncMark[t]=r.updated_at;});}
+function sinceFor(t){var m=_syncMark[t];if(!m)return '1970-01-01T00:00:00Z';return new Date(Date.parse(m)-120000).toISOString();}
+async function fetchChanged(t,since){
+  var all=[],from=0,size=1000;
+  while(true){
+    var r=await _db.from(t).select('*').gte('updated_at',since).order('updated_at',{ascending:true}).order('id',{ascending:true}).range(from,from+size-1);
+    if(r.error)throw r.error;
+    var rows=r.data||[];all=all.concat(rows);
+    if(rows.length<size)return all;
+    from+=size;
+  }
+}
+async function tableCount(t){var r=await _db.from(t).select('id',{count:'exact',head:true});if(r.error)throw r.error;return r.count||0;}
+function rowSig(a){return a.map(function(x){return x.id+'@'+(x.updated_at||'');}).sort().join(',');}
+function sortRows(a){a.sort(function(x,y){var cx=x.created_at||'9999',cy=y.created_at||'9999';return cx<cy?1:cx>cy?-1:String(x.id).localeCompare(String(y.id));});}
+function replaceTable(t,rows){var c=SYNC_TABLES[t],mapped=rows.map(c.map),diff=rowSig(mapped)!==rowSig(DB[c.key]||[]);DB[c.key]=mapped;noteMark(t,rows);return diff;}
+function mergeRows(t,rows){
+  var c=SYNC_TABLES[t],arr=DB[c.key]||(DB[c.key]=[]),idx={},n=0;
+  arr.forEach(function(x,i){idx[x.id]=i;});
+  rows.forEach(function(r){var m=c.map(r),i=idx[m.id];
+    if(i===undefined){arr.push(m);idx[m.id]=arr.length-1;n++;}
+    else if(String(arr[i].updated_at||'')!==String(m.updated_at||'')){arr[i]=m;n++;}
+  });
+  if(n)sortRows(arr);noteMark(t,rows);return n;
+}
 function mapEntry(r){return Object.assign({},r,{patientMrn:r.patient_mrn,editHistory:r.edit_history||[]});}
 function mapStockIn(r){return Object.assign({},r,{qtyReceived:r.qty_received,rep:r.location||'',receivedBy:r.received_by||''});}
 function mapAudit(r){return{ts:r.ts,action:r.action,id:r.entry_id,field:r.field,before:r.before_val,after:r.after_val,by:r.by_staff,created_at:r.created_at};}
@@ -1064,6 +1097,7 @@ async function loadFromSupabase(){
     if(DB.recalls.length)nextR=Math.max.apply(null,DB.recalls.map(function(x){return parseInt((x.id||'').replace('RC-',''))||0;}))+1;
     if(DB.disposals.length)nextDP=Math.max.apply(null,DB.disposals.map(function(x){return parseInt((x.id||'').replace('DP-',''))||0;}))+1;
     if(DB.inventoryChecks.length)nextIC=Math.max.apply(null,DB.inventoryChecks.map(function(x){return parseInt((x.id||'').replace('IC-',''))||0;}))+1;
+        _syncMark={};['log_entries','stock_in','disposals','recalls'].forEach(function(t,i){noteMark(t,res[i].data||[]);});_lastFullSync=Date.now();window._icSig=JSON.stringify(res[6].data||[]);
     _sbReady=true;_sbDot('#22c55e','Supabase: connected');
     localStorage.setItem('endo_db2',JSON.stringify(DB));return true;
   }catch(err){
@@ -1172,31 +1206,40 @@ async function sbSaveThresholds(){await sbWrite('settings','upsert',{key:'thresh
 function save(){localStorage.setItem('endo_db2',JSON.stringify(DB));localStorage.setItem('endo_ids2',JSON.stringify({e:nextE,s:nextS,r:nextR}));}
 async function pollSupabase(){
   if(!_sbReady||!navigator.onLine||!sessionStaff()||document.hidden)return;
-  // Flush any queued (unsynced) local writes first -- otherwise the fetch below
-  // will overwrite local state and any not-yet-synced entries will vanish.
+  // Flush queued (unsynced) writes first so nothing local gets overwritten
   var pending=JSON.parse(localStorage.getItem('sb_write_queue')||'[]');
   if(pending.length)await _flushWriteQueue();
-  // If writes are still queued after the flush attempt (still offline/failing),
-  // skip this poll entirely -- pulling "official" server state now would wipe
-  // out local items that haven't synced yet.
-  var stillPending=JSON.parse(localStorage.getItem('sb_write_queue')||'[]');
-  if(stillPending.length)return;
+  if(JSON.parse(localStorage.getItem('sb_write_queue')||'[]').length)return;
+  if(window._polling)return;window._polling=true;
+  var changed=0,names=Object.keys(SYNC_TABLES);
   try{
-    var res=await Promise.all([
-      fetchAll('log_entries',2),
-      fetchAll('stock_in'),
-      fetchAll('disposals'),
-      fetchAll('recalls'),
-      _db.from('inventory_checks').select('*').order('created_at',{ascending:false})
-    ]);
-    DB.entries=(res[0].data||[]).map(mapEntry);DB.stockIn=(res[1].data||[]).map(mapStockIn);
-    DB.disposals=res[2].data||[];DB.recalls=(res[3].data||[]).map(mapRecall);
-    if(!res[4].error&&res[4].data)DB.inventoryChecks=res[4].data;syncNextIds();
-    save();renderTable();updateStats();updateBadge();renderRecentLots();renderDisposals();
+    var full=!Object.keys(_syncMark).length||Date.now()-_lastFullSync>600000;
+    if(full){
+      // Safety net: full download every 10 minutes (or if updated_at isn't set up)
+      var res=await Promise.all(names.map(function(t){return fetchAll(t,t==='log_entries'?2:1);}));
+      names.forEach(function(t,i){if(replaceTable(t,res[i].data||[]))changed++;});
+      _lastFullSync=Date.now();
+    }else{
+      // Normal poll: only rows added/edited since last time, plus counts to catch deletions
+      var lists=await Promise.all(names.map(function(t){return fetchChanged(t,sinceFor(t));}));
+      var counts=await Promise.all(names.map(tableCount));
+      for(var i=0;i<names.length;i++){
+        changed+=mergeRows(names[i],lists[i]);
+        if(counts[i]!==(DB[SYNC_TABLES[names[i]].key]||[]).length){
+          var f=await fetchAll(names[i],names[i]==='log_entries'?2:1);
+          if(replaceTable(names[i],f.data||[]))changed++;
+        }
+      }
+    }
+    var ic=await _db.from('inventory_checks').select('*').order('created_at',{ascending:false});
+    if(!ic.error&&ic.data){var s=JSON.stringify(ic.data);if(s!==window._icSig){window._icSig=s;DB.inventoryChecks=ic.data;changed++;}}
+    if(!changed)return; // nothing new -- skip the redraw
+    syncNextIds();save();renderTable();updateStats();updateBadge();renderRecentLots();renderDisposals();
     if(document.getElementById('tab-inventory').classList.contains('active'))renderInventory();
     if(document.getElementById('tab-alerts').classList.contains('active'))renderAlerts();
     if(document.getElementById('tab-invcheck').classList.contains('active')){renderActiveCheckPanel();renderInvCheckHistory();}
   }catch(err){console.warn('Poll failed:',err);}
+  finally{window._polling=false;}
 }
 window.addEventListener('online',function(){_sbDot('#f59e0b','reconnecting...');_flushWriteQueue().then(function(){pollSupabase();});});
 window.addEventListener('offline',function(){_sbDot('#f59e0b','offline');});
@@ -1613,7 +1656,7 @@ document.getElementById('log-body').innerHTML='';document.getElementById('inv-co
   var banner=document.getElementById('personal-banner');if(banner)banner.style.display='none';
     var rcv=document.getElementById('rcv-list');if(rcv)rcv.innerHTML='';_selBucket=null;
       localStorage.removeItem('endo_db2');
-      DB.entries=[];DB.stockIn=[];DB.disposals=[];DB.recalls=[];DB.auditLog=[];DB.inventoryChecks=[];DB.fdaRecalls=[];
+      DB.entries=[];DB.stockIn=[];DB.disposals=[];DB.recalls=[];DB.auditLog=[];DB.inventoryChecks=[];DB.fdaRecalls=[];_syncMark={};_lastFullSync=0;
       ['alerts-list','recalls-list','audit-body','disposal-list','invcheck-history','stat-modal-tbody'].forEach(function(id){var el=document.getElementById(id);if(el)el.innerHTML='';});
   document.getElementById('login-pin').value='';document.getElementById('login-initials').value='';
   document.getElementById('login-error').textContent='';document.getElementById('login-loading').style.display='none';
