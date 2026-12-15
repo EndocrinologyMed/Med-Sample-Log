@@ -729,6 +729,7 @@ td.no-print .btn{margin:2px 2px 2px 0}
       <button class="cfg-tab-btn" data-cfg-tab="locations" onclick="showConfigTab('locations')" style="padding:10px 16px;border:none;background:none;cursor:pointer;font-size:13px;border-bottom:2px solid transparent;color:var(--muted);white-space:nowrap;font-family:inherit">Locations</button>
       <button class="cfg-tab-btn" data-cfg-tab="staff" onclick="showConfigTab('staff')" style="padding:10px 16px;border:none;background:none;cursor:pointer;font-size:13px;border-bottom:2px solid transparent;color:var(--muted);white-space:nowrap;font-family:inherit">Staff</button>
       <button class="cfg-tab-btn" data-cfg-tab="rules" onclick="showConfigTab('rules')" style="padding:10px 16px;border:none;background:none;cursor:pointer;font-size:13px;border-bottom:2px solid transparent;color:var(--muted);white-space:nowrap;font-family:inherit">Rules</button>
+      <button class="cfg-tab-btn" data-cfg-tab="products" onclick="showConfigTab('products')" style="padding:10px 16px;border:none;background:none;cursor:pointer;font-size:13px;border-bottom:2px solid transparent;color:var(--muted);white-space:nowrap;font-family:inherit">Products</button>
       <button class="cfg-tab-btn" data-cfg-tab="checklist" onclick="showConfigTab('checklist')" style="padding:10px 16px;border:none;background:none;cursor:pointer;font-size:13px;border-bottom:2px solid transparent;color:var(--muted);white-space:nowrap;font-family:inherit">Recall Checklist</button>
     </div>
     <div style="padding:20px;min-height:300px">
@@ -770,6 +771,15 @@ td.no-print .btn{margin:2px 2px 2px 0}
           
           <div class="field"><label>Session timeout (minutes)</label><input id="cfg-session-timeout" type="number" min="5" max="480"/><span style="font-size:11px;color:var(--muted)">Minutes of inactivity before sign-out (5-480)</span></div>
           <div class="field"><label>Inventory baseline date</label><input id="cfg-inv-baseline" type="date"/><span style="font-size:11px;color:var(--muted)">Dispensing/disposals before this date won't count against current stock -- use after a reset</span></div>
+        </div>
+      </div>
+            <div id="cfg-tab-products" class="cfg-tab-panel" style="display:none">
+        <p style="font-size:12px;color:var(--muted);margin-bottom:12px">Product names staff can pick when receiving stock. Removing a name only stops new entries under it -- existing records keep their name.</p>
+        <input id="cfg-prod-search" placeholder="Search products..." oninput="renderCfgProducts()" style="margin-bottom:8px"/>
+        <div id="cfg-products-list" style="max-height:260px;overflow-y:auto"></div>
+        <div style="display:flex;gap:8px;margin-top:12px">
+          <input id="cfg-new-product" placeholder="e.g. Ozempic 1mg" style="flex:1" onkeydown="if(event.key==='Enter')addCfgProduct()"/>
+          <button class="btn btn-primary btn-sm" onclick="addCfgProduct()">+ Add</button>
         </div>
       </div>
       <div id="cfg-tab-checklist" class="cfg-tab-panel" style="display:none">
@@ -964,7 +974,7 @@ var CONFIG = {
 // END CONFIGURATION
 // ================================================================
 
-var APP_VERSION='2026-12-15a'; 
+var APP_VERSION='2026-12-15b'; 
 var MEDS=CONFIG.medications,PHYSICIANS=CONFIG.providers,STAFF_LIST=CONFIG.staff;
 function pad(n){return String(n).padStart(2,'0');} 
 function normLot(s){return String(s||'').trim().toUpperCase();} 
@@ -1058,7 +1068,7 @@ function applySettingsRows(rows){
   var get=function(k){var r=(rows||[]).find(function(x){return x.key===k;});return r?r.value:undefined;};
   var th=get('thresholds');if(th)DB.settings.thresholds=th;
   var cc=get('clinic_config');
-  if(cc){var oldRole=currentRole();applyClinicConfig(cc);repopulateDropdowns();if(currentRole()!==oldRole)applyRoleRestrictions(sessionStaff());}
+  if(cc){var oldRole=currentRole();applyClinicConfig(cc);repopulateDropdowns();populateMedLists();if(currentRole()!==oldRole)applyRoleRestrictions(sessionStaff());}
   var df=get('dismissed_fda_recalls');
   if(Array.isArray(df)){if(!DB.fdaRecalls)DB.fdaRecalls=[];df.forEach(function(n){var ex=DB.fdaRecalls.find(function(r){return r.recall_number===n;});if(ex)ex.dismissed=true;else DB.fdaRecalls.push({recall_number:n,dismissed:true,fetched:'',product:'',reason:'',firm:'',classification:'',lots:'',status:''});});}
   DISMISSED=get('dismissed_alerts')||{};
@@ -1794,7 +1804,7 @@ function openNewBox(){
   _selBucket=null;lotKnown=false;window._newBoxMode=true;
   document.getElementById('ip-qty').focus();
 }
-function saveIntakeAndContinue(){
+async function saveIntakeAndContinue(){
   if(currentRole()==='readonly'){denyMsg('add inventory');return;}
   var lot=normLot(document.getElementById('f-lot').value),med=document.getElementById('ip-med').value.trim();
   var exp=document.getElementById('ip-exp').value,qty=parseInt(document.getElementById('ip-qty').value)||0;
@@ -1803,11 +1813,7 @@ function saveIntakeAndContinue(){
   if(!exp){alert('Expiration date is required.');return;}
   if(qty<1){alert('Qty must be at least 1.');return;}
   if(!loc){alert('Storage location is required.');return;}
-  var existingNamesIP=[...new Set(DB.stockIn.map(function(s){return s.med;}).filter(Boolean))];
-  var exactCIIP=existingNamesIP.find(function(n){return n.trim().toLowerCase()===med.trim().toLowerCase();});
-  if(exactCIIP&&exactCIIP!==med){med=exactCIIP;}
-  else if(!exactCIIP){var fwIP=med.split(' ')[0].toLowerCase();var simIP=existingNamesIP.filter(function(n){return n.split(' ')[0].toLowerCase()===fwIP;});
-    if(simIP.length&&!confirm('"'+med+'" is a new medication name. These existing names start the same way:\n\n'+simIP.slice(0,8).join('\n')+'\n\nOK = add "'+med+'" as a new name\nCancel = go back and pick one of these'))return;}
+  var pm=await requireProduct(med);if(!pm)return;med=pm;
   var dupS=DB.stockIn.find(function(s){return normLot(s.lot)===lot&&(s.rep||'')===loc&&String(s.med||'').trim().toLowerCase()===med.toLowerCase()&&rcvAgeHours(s)<=24;});
   if(dupS&&!confirm('Possible double entry\n\n'+dupS.qtyReceived+' '+plural(dupS.qtyReceived,dupS.unit)+' of '+dupS.med+' (Lot '+normLot(dupS.lot)+') was already received into '+loc+' by '+(CONFIG.staffNames[dupS.receivedBy]||dupS.receivedBy||'someone')+' '+agoText(rcvAgeHours(dupS))+' ('+dupS.id+').\n\nOK = this is a separate box, record it\nCancel = don\'t record'))return;
   var entry={id:'SI-'+String(nextS++).padStart(4,'0')+ID_SUFFIX,date:today(),med:med,lot:lot,brand:document.getElementById('ip-brand').value.trim(),exp:exp,qtyReceived:qty,unit:document.getElementById('ip-unit').value,rep:loc};
@@ -1816,7 +1822,7 @@ function saveIntakeAndContinue(){
   populateMedLists();lotAutofill(lot);renderRecentLots();renderInventory();toast('Stock recorded: '+qty+'x '+med+' (Lot '+lot+')');
 }
 function populateMedLists(){
-  var names=[...new Set(DB.stockIn.map(function(s){return s.med;}).filter(Boolean))].sort();
+  var names=productList();
   if(!names.length)names=MEDS.map(function(m){return m.name;});
   ['ml1','ml2','ml3','ml4'].forEach(function(id){var dl=document.getElementById(id);if(!dl)return;dl.innerHTML='';names.forEach(function(n){var o=document.createElement('option');o.value=n;dl.appendChild(o);});});
 }
@@ -2047,20 +2053,12 @@ function exportCSV(){
 }
 
 // ── INVENTORY ─────────────────────────────────────────────────
-function addStockIn(){
+async function addStockIn(){
   if(currentRole()==='readonly'){denyMsg('add inventory');return;}
   var med=document.getElementById('si-med').value.trim(),lot=normLot(document.getElementById('si-lot').value);
   var exp=document.getElementById('si-exp').value,qty=parseInt(document.getElementById('si-qty').value)||0,loc=document.getElementById('si-rep').value;
   if(!med||!lot||!exp||qty<1||!loc){alert('Please fill all required fields including Storage Location.');return;}
-  // Normalize medication name -- auto-correct case mismatches, warn on close-but-different names
-  var existingNames=[...new Set(DB.stockIn.map(function(s){return s.med;}).filter(Boolean))];
-  var exactCI=existingNames.find(function(n){return n.trim().toLowerCase()===med.trim().toLowerCase();});
-  if(exactCI&&exactCI!==med){med=exactCI;document.getElementById('si-med').value=med;toast('Medication name corrected to: '+med);}
-  else if(!exactCI){
-    var firstWord=med.split(' ')[0].toLowerCase();
-    var similar=existingNames.find(function(n){return n.split(' ')[0].toLowerCase()===firstWord&&n.trim().toLowerCase()!==med.trim().toLowerCase();});
-    if(similar&&!confirm('"'+med+'" looks similar to existing "'+similar+'". Click OK to use the new name, or Cancel to go back and pick from the suggestions.')){return;}
-  }
+    var pm=await requireProduct(med);if(!pm)return;if(pm!==med){med=pm;document.getElementById('si-med').value=med;}
   var dupS=DB.stockIn.find(function(s){return normLot(s.lot)===lot&&(s.rep||'')===loc&&String(s.med||'').trim().toLowerCase()===med.toLowerCase()&&rcvAgeHours(s)<=24;});
   if(dupS&&!confirm('Possible double entry\n\n'+dupS.qtyReceived+' '+plural(dupS.qtyReceived,dupS.unit)+' of '+dupS.med+' (Lot '+normLot(dupS.lot)+') was already received into '+loc+' by '+(CONFIG.staffNames[dupS.receivedBy]||dupS.receivedBy||'someone')+' '+agoText(rcvAgeHours(dupS))+' ('+dupS.id+').\n\nOK = this is a separate box, record it\nCancel = don\'t record'))return;
   var entry={id:'SI-'+String(nextS++).padStart(4,'0')+ID_SUFFIX,date:today(),med:med,lot:lot,exp:exp,qtyReceived:qty,unit:document.getElementById('si-unit').value,rep:loc};
@@ -2263,13 +2261,13 @@ function _openSiEditModal(id){
   document.getElementById('si-edit-modal').style.display='flex';setTimeout(function(){document.getElementById('sie-med').focus();},50);
 }
 function closeSiEditModal(){document.getElementById('si-edit-modal').style.display='none';editingStockId=null;}
-function saveStockInEdit(){
+async function saveStockInEdit(){
   if(!editingStockId)return;var idx=DB.stockIn.findIndex(function(x){return x.id===editingStockId;});if(idx<0)return;
   var staff=document.getElementById('sie-staff').value;if(!staff){alert('Please select your initials.');return;}
   var med=document.getElementById('sie-med').value.trim(),lot=normLot(document.getElementById('sie-lot').value);
   var exp=document.getElementById('sie-exp').value,qty=parseInt(document.getElementById('sie-qty').value)||0;
   var unit=document.getElementById('sie-unit').value,rep=document.getElementById('sie-rep').value;
-  if(!med||!lot||!exp||qty<1||!rep){alert('Please fill all required fields.');return;}
+  if(!med||!lot||!exp||qty<1||!rep){alert('Please fill all required fields.');return;}   var pm=await requireProduct(med);if(!pm)return;med=pm;
   var before=DB.stockIn[idx],updated=Object.assign({},before,{med:med,lot:lot,exp:exp,qtyReceived:qty,unit:unit,rep:rep});
   var labels={med:'Medication',lot:'Lot #',exp:'Expiration',qtyReceived:'Qty received',unit:'Unit',rep:'Storage location'};
   var changed=Object.keys(labels).filter(function(k){return String(before[k]||'')!==String(updated[k]||'');});
@@ -2788,7 +2786,7 @@ function icAddLotFill(v){
   var e=document.getElementById('ic-add-exp');if(!e.value&&b.exp)e.value=b.exp;
   ensureUnitOption(document.getElementById('ic-add-unit'),b.unit);
 }
-function addUnlistedCheckItem(){
+async function addUnlistedCheckItem(){
   var med=document.getElementById('ic-add-med').value.trim();
   var lot=normLot(document.getElementById('ic-add-lot').value);
   var rep=document.getElementById('ic-add-rep').value;
@@ -2801,7 +2799,7 @@ function addUnlistedCheckItem(){
   if(!exp){alert('Expiration date is required for a lot that is not in inventory yet.');return;}
   if(!note){alert('Please add a note explaining why this lot was not on the list.');return;}
   var names=[...new Set(DB.stockIn.map(function(s){return s.med;}).filter(Boolean))];
-  var match=names.find(function(n){return n.trim().toLowerCase()===med.toLowerCase();});if(match)med=match;
+  var pm=await requireProduct(med);if(!pm)return;med=pm;
   if(currentCheckItems.some(function(i){return normLot(i.lot)===lot&&(i.rep||'')===rep;})){alert('Lot '+lot+' in '+rep+' is already on this check. Enter the count on its row.');return;}
   var b=findBucket(bucketKey(med,lot,rep));
   currentCheckItems.push({med:med,lot:lot,rep:rep,unit:(b&&b.unit)||unit,expected:b?b.remaining:0,actual:cnt,note:note,revealed:true,lastChecked:null,added:true,exp:exp});
@@ -3234,6 +3232,7 @@ function applyClinicConfig(cfg){
   if(cfg.sessionTimeoutMinutes!==undefined)CONFIG.sessionTimeoutMinutes=cfg.sessionTimeoutMinutes;
   if(cfg.inventoryBaselineDate!==undefined)CONFIG.inventoryBaselineDate=cfg.inventoryBaselineDate;
   if(cfg.recallChecklist&&cfg.recallChecklist.length)CONFIG.recallChecklist=cfg.recallChecklist;
+  if(cfg.products&&cfg.products.length)CONFIG.products=cfg.products;
   if(cfg.staff&&cfg.staff.length){CONFIG.staff=cfg.staff;STAFF_LIST=cfg.staff;}
   if(cfg.staffNames&&Object.keys(cfg.staffNames).length)CONFIG.staffNames=cfg.staffNames;
   if(cfg.roles&&Object.keys(cfg.roles).length)CONFIG.roles=cfg.roles;
@@ -3267,7 +3266,7 @@ function showConfigTab(tab){
   var panel=document.getElementById('cfg-tab-'+tab);if(panel)panel.style.display='block';
 }
 function renderConfigEditorUI(){
-  renderCfgProviders();renderCfgLocations();renderCfgStaff();renderCfgChecklist();
+  renderCfgProviders();renderCfgLocations();renderCfgStaff();renderCfgChecklist();renderCfgProducts();
   document.getElementById('cfg-sample-count').value=CONFIG.sampleLimitCount;
   document.getElementById('cfg-sample-days').value=CONFIG.sampleLimitDays;
   document.getElementById('cfg-expiry-warn').value=CONFIG.expiryWarnDays;
@@ -3383,7 +3382,7 @@ async function saveClinicConfig(){
     expiryWarnDays:CONFIG.expiryWarnDays,defaultLowStockThreshold:CONFIG.defaultLowStockThreshold,
     sessionTimeoutMinutes:CONFIG.sessionTimeoutMinutes,recallChecklist:CONFIG.recallChecklist,
     staff:CONFIG.staff,staffNames:CONFIG.staffNames,roles:CONFIG.roles,userPins:CONFIG.userPins,
-    inventoryBaselineDate:CONFIG.inventoryBaselineDate};
+    inventoryBaselineDate:CONFIG.inventoryBaselineDate,products:CONFIG.products||[]};
   var _qb=JSON.parse(localStorage.getItem('sb_write_queue')||'[]').length;
   await sbWrite('settings','upsert',{key:'clinic_config',value:cfg});
   var _cfgQueued=JSON.parse(localStorage.getItem('sb_write_queue')||'[]').length>_qb;
@@ -3396,7 +3395,51 @@ async function saveClinicConfig(){
   if(btn){btn.innerHTML='&#128190; Save all changes';btn.disabled=false;}
   toast(_cfgQueued?'Settings queued -- not saved yet':'Configuration saved — changes are live for all users');
 }
-
+// ── PRODUCT LIST: names picked from a list (#8B, 2026-12-15b) ──
+function productList(){
+  if(CONFIG.products&&CONFIG.products.length)return CONFIG.products.slice();
+  return [...new Set(DB.stockIn.map(function(s){return String(s.med||'').trim();}).filter(Boolean))].sort(function(a,b){return a.localeCompare(b);});
+}
+function matchProduct(name){var n=String(name||'').trim().toLowerCase();return productList().find(function(p){return p.toLowerCase()===n;})||null;}
+// Returns the approved name, or null if it can't be used. Admins can add a new name on the spot.
+async function requireProduct(name){
+  var m=matchProduct(name);if(m)return m;
+  name=String(name||'').trim();if(!name)return null;
+  if(currentRole()!=='admin'){alert('"'+name+'" is not on the product list.\n\nPick a name from the suggestions as you type. If this is a new product, ask an admin to add it in Settings > Products.');return null;}
+  var fw=name.split(' ')[0].toLowerCase(),sim=productList().filter(function(p){return p.split(' ')[0].toLowerCase()===fw;});
+  if(!confirm('"'+name+'" is not on the product list.'+(sim.length?'\n\nSimilar names already on the list:\n'+sim.slice(0,8).join('\n'):'')+'\n\nOK = add "'+name+'" to the product list\nCancel = go back and pick one'))return null;
+  if(!CONFIG.products||!CONFIG.products.length)CONFIG.products=productList();
+  CONFIG.products.push(name);CONFIG.products.sort(function(a,b){return a.localeCompare(b);});
+  await sbWrite('settings','upsert',{key:'clinic_config',value:buildClinicCfg()});
+  var ar={ts:new Date().toISOString(),action:'config-edit',id:'CONFIG',field:'product list',before:'--',after:'Product added: '+name,by:sessionStaff()||'?'};
+  DB.auditLog.unshift(ar);sbSaveAudit(ar);populateMedLists();toast('Added to product list: '+name);
+  return name;
+}
+function buildClinicCfg(){
+  return {providers:CONFIG.providers,storageLocations:CONFIG.storageLocations,
+    sampleLimitCount:CONFIG.sampleLimitCount,sampleLimitDays:CONFIG.sampleLimitDays,
+    expiryWarnDays:CONFIG.expiryWarnDays,defaultLowStockThreshold:CONFIG.defaultLowStockThreshold,
+    sessionTimeoutMinutes:CONFIG.sessionTimeoutMinutes,recallChecklist:CONFIG.recallChecklist,
+    staff:CONFIG.staff,staffNames:CONFIG.staffNames,roles:CONFIG.roles,userPins:CONFIG.userPins,
+    inventoryBaselineDate:CONFIG.inventoryBaselineDate,products:CONFIG.products||[]};
+}
+function renderCfgProducts(){
+  var el=document.getElementById('cfg-products-list');if(!el)return;
+  if(!CONFIG.products||!CONFIG.products.length)CONFIG.products=productList();
+  var q=((document.getElementById('cfg-prod-search')||{}).value||'').toLowerCase();
+  var list=CONFIG.products.filter(function(p){return !q||p.toLowerCase().indexOf(q)>=0;});
+  el.innerHTML=list.map(function(p){return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)"><span style="flex:1;font-size:13px">'+esc(p)+'</span><button class="btn btn-sm btn-danger" onclick="removeCfgProduct(\''+jsArg(p)+'\')">Remove</button></div>';}).join('')||'<p style="color:var(--muted);font-size:12px">No matching products.</p>';
+}
+function addCfgProduct(){
+  var inp=document.getElementById('cfg-new-product'),v=inp.value.trim();if(!v)return;
+  if(!CONFIG.products||!CONFIG.products.length)CONFIG.products=productList();
+  if(CONFIG.products.some(function(p){return p.toLowerCase()===v.toLowerCase();})){toast('Already on the list.');return;}
+  CONFIG.products.push(v);CONFIG.products.sort(function(a,b){return a.localeCompare(b);});inp.value='';renderCfgProducts();
+}
+function removeCfgProduct(p){
+  if(!confirm('Remove "'+p+'" from the product list?\n\nExisting records keep this name. Staff just won\'t be able to pick it for new stock.'))return;
+  CONFIG.products=CONFIG.products.filter(function(x){return x!==p;});renderCfgProducts();
+}
 // ── EXPORT EVERYTHING: full backup file for admins (2026-12-15a) ──
 async function exportEverything(){
   if(currentRole()!=='admin'){toast('Admin only.');return;}
@@ -3519,6 +3562,7 @@ async function submitInitInventory(){
   if(!valid.length){alert('Please fill in at least one complete row (Medication, Lot #, Expiry, Qty, Location are required).');return;}
   if(skip>0&&!confirm(skip+' incomplete row'+(skip===1?'':'s')+' will be skipped. Submit the '+valid.length+' complete lot'+(valid.length===1?'':'s')+'?'))return;
   if(!confirm('Add '+valid.length+' lot'+(valid.length===1?'':'s')+' as receipts dated today?\n\nThis establishes your starting inventory. The action will be logged in the audit trail.'))return;
+    for(var pi=0;pi<valid.length;pi++){var pmi=await requireProduct(valid[pi].med);if(!pmi)return;valid[pi].med=pmi;}
   var btn=document.querySelector('#init-inventory-modal .btn-primary');
   if(btn){btn.textContent='Saving...';btn.disabled=true;}
   // Normalize med names
