@@ -439,7 +439,7 @@ td.no-print .btn{margin:2px 2px 2px 0}
         <option value="inv-check">Inventory check</option>
         <option value="receive">Stock received</option>
           <option value="limit-override">Sample limit override</option>
-          <option value="data-gap">Data gap</option><option value="alert-dismiss">Alert dismissed</option><option value="alert-restore">Alert restored</option>
+          <option value="data-gap">Data gap</option><option value="export">Full export</option><option value="alert-dismiss">Alert dismissed</option><option value="alert-restore">Alert restored</option>
       </select>
     </div>
     <div class="tbl-wrap"><table>
@@ -783,7 +783,7 @@ td.no-print .btn{margin:2px 2px 2px 0}
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-top:1px solid var(--border);background:var(--bg);border-radius:0 0 var(--radius-lg) var(--radius-lg)">
       <p style="font-size:12px;color:var(--muted)">Changes are saved to Supabase and apply to all devices immediately.</p>
-      <div style="display:flex;gap:8px;align-items:center"><button id="failed-writes-btn" type="button" class="btn btn-ghost btn-sm" onclick="reviewFailedWrites()">Failed saves on this computer (0)</button><button id="cfg-save-btn" class="btn btn-primary" onclick="saveClinicConfig()">&#128190; Save all changes</button></div>
+      <div style="display:flex;gap:8px;align-items:center"><button id="export-all-btn" type="button" class="btn btn-ghost btn-sm" onclick="exportEverything()">&#11015; Export everything</button><button id="failed-writes-btn" type="button" class="btn btn-ghost btn-sm" onclick="reviewFailedWrites()">Failed saves on this computer (0)</button><button id="cfg-save-btn" class="btn btn-primary" onclick="saveClinicConfig()">&#128190; Save all changes</button></div>
     </div>
   </div>
 </div>
@@ -964,7 +964,7 @@ var CONFIG = {
 // END CONFIGURATION
 // ================================================================
 
-var APP_VERSION='2026-12-14a'; 
+var APP_VERSION='2026-12-15a'; 
 var MEDS=CONFIG.medications,PHYSICIANS=CONFIG.providers,STAFF_LIST=CONFIG.staff;
 function pad(n){return String(n).padStart(2,'0');} 
 function normLot(s){return String(s||'').trim().toUpperCase();} 
@@ -1052,6 +1052,18 @@ function mergeRows(t,rows){
   });
   if(n)sortRows(arr);noteMark(t,rows);return n;
 }
+// ── SETTINGS SYNC: pick up admin changes every 30 sec (2026-12-14b) ──
+function settingsSig(rows){return JSON.stringify((rows||[]).map(function(r){return [r.key,r.value];}).sort(function(a,b){return a[0]<b[0]?-1:a[0]>b[0]?1:0;}));}
+function applySettingsRows(rows){
+  var get=function(k){var r=(rows||[]).find(function(x){return x.key===k;});return r?r.value:undefined;};
+  var th=get('thresholds');if(th)DB.settings.thresholds=th;
+  var cc=get('clinic_config');
+  if(cc){var oldRole=currentRole();applyClinicConfig(cc);repopulateDropdowns();if(currentRole()!==oldRole)applyRoleRestrictions(sessionStaff());}
+  var df=get('dismissed_fda_recalls');
+  if(Array.isArray(df)){if(!DB.fdaRecalls)DB.fdaRecalls=[];df.forEach(function(n){var ex=DB.fdaRecalls.find(function(r){return r.recall_number===n;});if(ex)ex.dismissed=true;else DB.fdaRecalls.push({recall_number:n,dismissed:true,fetched:'',product:'',reason:'',firm:'',classification:'',lots:'',status:''});});}
+  DISMISSED=get('dismissed_alerts')||{};
+  var fl=get('fda_lot_check');if(fl){window._fdaLot=fl;mergeFdaLotHits();}
+}
 function mapEntry(r){return Object.assign({},r,{patientMrn:r.patient_mrn,editHistory:r.edit_history||[]});}
 function mapStockIn(r){return Object.assign({},r,{qtyReceived:r.qty_received,rep:r.location||'',receivedBy:r.received_by||''});}
 function mapAudit(r){return{ts:r.ts,action:r.action,id:r.entry_id,field:r.field,before:r.before_val,after:r.after_val,by:r.by_staff,created_at:r.created_at};}
@@ -1097,7 +1109,7 @@ async function loadFromSupabase(){
     if(DB.recalls.length)nextR=Math.max.apply(null,DB.recalls.map(function(x){return parseInt((x.id||'').replace('RC-',''))||0;}))+1;
     if(DB.disposals.length)nextDP=Math.max.apply(null,DB.disposals.map(function(x){return parseInt((x.id||'').replace('DP-',''))||0;}))+1;
     if(DB.inventoryChecks.length)nextIC=Math.max.apply(null,DB.inventoryChecks.map(function(x){return parseInt((x.id||'').replace('IC-',''))||0;}))+1;
-        _syncMark={};['log_entries','stock_in','disposals','recalls'].forEach(function(t,i){noteMark(t,res[i].data||[]);});_lastFullSync=Date.now();window._icSig=JSON.stringify(res[6].data||[]);
+        _syncMark={};['log_entries','stock_in','disposals','recalls'].forEach(function(t,i){noteMark(t,res[i].data||[]);});_lastFullSync=Date.now();window._icSig=JSON.stringify(res[6].data||[]);window._setSig=settingsSig(res[5].data);
     _sbReady=true;_sbDot('#22c55e','Supabase: connected');
     localStorage.setItem('endo_db2',JSON.stringify(DB));return true;
   }catch(err){
@@ -1233,7 +1245,11 @@ async function pollSupabase(){
     }
     var ic=await _db.from('inventory_checks').select('*').order('created_at',{ascending:false});
     if(!ic.error&&ic.data){var s=JSON.stringify(ic.data);if(s!==window._icSig){window._icSig=s;DB.inventoryChecks=ic.data;changed++;}}
-    if(!changed)return; // nothing new -- skip the redraw
+    var st=await _db.from('settings').select('key,value');
+    if(!st.error&&st.data){var ss=settingsSig(st.data);
+      // Don't overwrite Settings while an admin has the editor open -- it applies after they close it
+      if(ss!==window._setSig&&document.getElementById('config-editor-modal').style.display!=='flex'){window._setSig=ss;applySettingsRows(st.data);changed++;}}
+      if(!changed)return; // nothing new -- skip the redraw
     syncNextIds();save();renderTable();updateStats();updateBadge();renderRecentLots();renderDisposals();
     if(document.getElementById('tab-inventory').classList.contains('active'))renderInventory();
     if(document.getElementById('tab-alerts').classList.contains('active'))renderAlerts();
@@ -1656,7 +1672,7 @@ document.getElementById('log-body').innerHTML='';document.getElementById('inv-co
   var banner=document.getElementById('personal-banner');if(banner)banner.style.display='none';
     var rcv=document.getElementById('rcv-list');if(rcv)rcv.innerHTML='';_selBucket=null;
       localStorage.removeItem('endo_db2');
-      DB.entries=[];DB.stockIn=[];DB.disposals=[];DB.recalls=[];DB.auditLog=[];DB.inventoryChecks=[];DB.fdaRecalls=[];_syncMark={};_lastFullSync=0;
+      DB.entries=[];DB.stockIn=[];DB.disposals=[];DB.recalls=[];DB.auditLog=[];DB.inventoryChecks=[];DB.fdaRecalls=[];_syncMark={};_lastFullSync=0;window._setSig=null;
       ['alerts-list','recalls-list','audit-body','disposal-list','invcheck-history','stat-modal-tbody'].forEach(function(id){var el=document.getElementById(id);if(el)el.innerHTML='';});
   document.getElementById('login-pin').value='';document.getElementById('login-initials').value='';
   document.getElementById('login-error').textContent='';document.getElementById('login-loading').style.display='none';
@@ -2591,7 +2607,7 @@ function renderAudit(){
     var matchA=!af||l.action===af;
     return matchQ&&matchA;
   });
-  function acBadge(a){if(a==='delete')return'<span class="badge danger">delete</span>';if(a==='edit')return'<span class="badge warn">edit</span>';if(a==='inv-edit')return'<span class="badge info">inv edit</span>';if(a==='inv-delete')return'<span class="badge danger">inv remove</span>';if(a==='recall-action')return'<span class="badge info">recall</span>';if(a==='recall-email-failed')return'<span class="badge danger">email fail</span>';if(a==='disposal')return'<span class="badge warn">disposal</span>';if(a==='inv-check')return'<span class="badge info">inv check</span>';if(a==='config-edit')return'<span class="badge info">config</span>';if(a==='receive')return'<span class="badge ok">received</span>';if(a==='limit-override')return'<span class="badge warn">limit override</span>';if(a==='alert-dismiss')return'<span class="badge warn">alert dismissed</span>';if(a==='alert-restore')return'<span class="badge info">alert restored</span>';if(a==='data-gap')return'<span class="badge danger">data gap</span>';return'<span class="badge ok">add</span>';}
+  function acBadge(a){if(a==='delete')return'<span class="badge danger">delete</span>';if(a==='edit')return'<span class="badge warn">edit</span>';if(a==='inv-edit')return'<span class="badge info">inv edit</span>';if(a==='inv-delete')return'<span class="badge danger">inv remove</span>';if(a==='recall-action')return'<span class="badge info">recall</span>';if(a==='recall-email-failed')return'<span class="badge danger">email fail</span>';if(a==='disposal')return'<span class="badge warn">disposal</span>';if(a==='inv-check')return'<span class="badge info">inv check</span>';if(a==='config-edit')return'<span class="badge info">config</span>';if(a==='receive')return'<span class="badge ok">received</span>';if(a==='limit-override')return'<span class="badge warn">limit override</span>';if(a==='alert-dismiss')return'<span class="badge warn">alert dismissed</span>';if(a==='alert-restore')return'<span class="badge info">alert restored</span>';if(a==='export')return'<span class="badge info">full export</span>';if(a==='data-gap')return'<span class="badge danger">data gap</span>';return'<span class="badge ok">add</span>';}
   if(!logs.length){tb.innerHTML='<tr><td colspan="7" style="text-align:center;padding:24px;color:var(--muted)">No records match your filter.</td></tr>';return;}
   tb.innerHTML=logs.map(function(l){return'<tr><td style="font-size:11px;white-space:nowrap">'+esc(fmtDT(l.ts))+'</td><td>'+acBadge(l.action)+'</td><td style="font-family:monospace;font-size:11px">'+esc(l.id)+'</td><td style="color:var(--muted)">'+esc(l.field)+'</td><td style="font-size:11px;max-width:160px;color:var(--muted)" title="'+esc(l.before)+'">'+esc(l.before)+'</td><td style="font-size:11px;max-width:160px" title="'+esc(l.after)+'">'+esc(l.after)+'</td><td style="font-family:monospace;text-align:center">'+esc(l.by)+'</td></tr>';}).join('');
   var st=document.getElementById('audit-status');if(st)st.textContent='Showing '+logs.length+' of '+DB.auditLog.length+' loaded records';
@@ -3381,7 +3397,29 @@ async function saveClinicConfig(){
   toast(_cfgQueued?'Settings queued -- not saved yet':'Configuration saved — changes are live for all users');
 }
 
-
+// ── EXPORT EVERYTHING: full backup file for admins (2026-12-15a) ──
+async function exportEverything(){
+  if(currentRole()!=='admin'){toast('Admin only.');return;}
+  var btn=document.getElementById('export-all-btn');if(btn){btn.disabled=true;btn.textContent='Exporting...';}
+  try{
+    var names=['log_entries','stock_in','disposals','recalls','inventory_checks','audit_log'];
+    var res=await Promise.all(names.map(function(t){return fetchAll(t);}));
+    var st=await _db.from('settings').select('*');if(st.error)throw st.error;
+    // Leave PIN hashes out of the file on purpose
+    var settings=(st.data||[]).map(function(r){if(r.key!=='clinic_config'||!r.value)return r;var v=Object.assign({},r.value);delete v.userPins;return Object.assign({},r,{value:v});});
+    var out={exported_at:new Date().toISOString(),exported_by:sessionStaff(),app_version:APP_VERSION,note:'Full backup of the Medication Sample Log. Contains patient MRNs -- store only on a secure clinic drive. PIN hashes are left out.',counts:{},tables:{}};
+    names.forEach(function(t,i){out.tables[t]=res[i].data||[];out.counts[t]=out.tables[t].length;});
+    out.tables.settings=settings;out.counts.settings=settings.length;
+    var blob=new Blob([JSON.stringify(out,null,1)],{type:'application/json'});
+    var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='sample-log-full-backup-'+today()+'.json';
+    document.body.appendChild(a);a.click();setTimeout(function(){URL.revokeObjectURL(a.href);a.remove();},2000);
+    var summary=names.concat(['settings']).map(function(t){return t+' '+out.counts[t];}).join(', ');
+    var ar={ts:new Date().toISOString(),action:'export',id:'EXPORT',field:'full export',before:'--',after:summary,by:sessionStaff()||'?'};
+    DB.auditLog.unshift(ar);sbSaveAudit(ar);
+    toast('Backup downloaded -- '+summary,6000);
+  }catch(err){console.error('Export failed:',err);alert('Export failed: '+((err&&err.message)||err)+'\n\nNothing was changed. Try again in a minute.');}
+  finally{if(btn){btn.disabled=false;btn.innerHTML='&#11015; Export everything';}}
+}
 // ── INITIALIZE INVENTORY ──────────────────────────────────────
 var _initRows = [];
 
